@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-11-29
+
+Signed revocation lists, an append-only transparency log of releases and a signature overview for HiveXUI. Adds the `managed-format-6` migration: a suite upgrade needs `--allow-migrations` for HiveSkills, and downgrading needs the backup the upgrade took.
+
 ### Added
 
 - Signed revocation lists. A revocation authority key, pinned separately from the publisher keys with the new `HIVE_SKILLS_REVOCATION_KEYS`, signs a list of revoked publisher keys and releases (`node scripts/sign-release.mjs sign-revocations`). `PUT /admin/revocations` accepts a list only when such a key signed it, it has not expired and its `sequence` is above the current one; `GET /v1/revocations` serves it unchanged to enrolled targets and administrators. Releases are revoked by slug and version and by digest, keys by public key; the registry records the public key behind each stored signature, so a revoked key's releases are still recognised after the key is unpinned. Publishing withdraws every revoked release, and every release signed by a revoked pinned key, from its channels (audited as automatic `release.withdraw`, in the event feed); the registry then refuses to promote, upload or re-upload a revoked release (checked again in the storing transaction), to promote a release signed by a revoked key, and new signatures by a revoked key. Lists are append-only; `GET /v1/revocations/<sequence>` serves any earlier one.
