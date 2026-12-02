@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [1.12.1] - 2026-12-02
+
+Rebuild of 1.12.0 with a patched OpenSSL in the image. No behaviour change.
+
+### Security
+
+- Security: OpenSSL 4.0.4 in the image (CVE-2026-107494, CVE-2026-124709). No behaviour change. The image now builds on the runtime image `hive-node-runtime` 26.13.1-2, which requires `openssl-4.0`, `openssl-4.0-libcrypto` and `openssl-4.0-libssl` 4.0.4-r0 or later.
+
+### Migrations
+
+- None. The database schema is unchanged from 1.12.0 (`managed-format-6`), so a suite upgrade needs no `--allow-migrations` for HiveSkills and downgrading to 1.12.0 is safe.
+
+### Upgrade notes
+
+- Nothing to do: no new settings, and the Hermes bridge is unchanged from 1.12.0, so agent hosts need no redeploy.
+
 ## [1.12.0] - 2026-11-29
 
 Signed revocation lists, an append-only transparency log of releases and a signature overview for HiveXUI. Adds the `managed-format-6` migration: a suite upgrade needs `--allow-migrations` for HiveSkills, and downgrading needs the backup the upgrade took.
