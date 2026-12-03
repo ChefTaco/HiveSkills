@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+### Security
+
+- Automatic canary promotion can no longer be triggered by one target's receipts. With
+  `HIVE_SKILLS_CANARY_PROMOTE_AFTER` set, a release is promoted only after at least two distinct
+  canary targets have each reported it activated for ten minutes, by the registry's own clock.
+  A receipt now counts, for promotion and for automatic rollback, only for the skills its
+  target is assigned.
+
+### Upgrade notes
+
+- `HIVE_SKILLS_CANARY_PROMOTE_AFTER=1` now behaves as `2`: a fleet with a single canary target
+  is no longer promoted automatically (promote by hand, or enroll a second canary target).
+  Every automatic promotion also waits until the counted targets have reported the release
+  activated for at least ten minutes, so with the bridge's 15-minute timer it happens on their
+  second report instead of the first. The settings keep their names and values.
+- Automatic rollback still acts on one target's `restart_failed` receipt, now only for skills
+  that target is assigned.
+
 ## [1.12.1] - 2026-12-02
 
 Rebuild of 1.12.0 with a patched OpenSSL in the image. No behaviour change.

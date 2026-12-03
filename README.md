@@ -269,12 +269,19 @@ Both rules are off by default and act only on the canary channel's current relea
 receipts canary targets send:
 
 - `HIVE_SKILLS_CANARY_PROMOTE_AFTER=N` promotes the canary release to stable once `N` distinct
-  canary targets report it (exact version and digest) `activated`. A release with an advisory is
-  never promoted automatically.
+  canary targets, and never fewer than two, have each reported it (exact version and digest)
+  `activated` for at least ten minutes without reporting anything else in between. The registry
+  keeps that time itself (`healthySince` in the stored receipt); with the bridge's 15-minute
+  timer a release is promoted on the targets' second report. A setting of `1` behaves as `2`,
+  so a fleet with one canary target is never promoted automatically. A release with an advisory
+  is never promoted automatically.
 - `HIVE_SKILLS_CANARY_AUTO_ROLLBACK=true` puts canary back on the stable release when a canary
   target reports `restart_failed` with the canary release installed by the activation that failed,
   or withdraws canary when stable has no release of that skill. Skills that were already running on
   that target are left alone.
+
+A receipt counts only for the skills its target is assigned: a target enrolled with a skill list
+cannot promote or roll back a release of a skill outside that list.
 
 The Hermes bridge reports both outcomes. After installing changed skills it restarts the gateway
 and, when the gateway was running, checks that it is still active, and was not restarted again by

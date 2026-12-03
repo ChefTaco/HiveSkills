@@ -33,7 +33,7 @@ import { archiveDigest } from './archive-digest.js';
 import { keyRevocation, rawPublicKey, releaseRevocation, verifyReleaseSignature, verifyRevocationList, type RevocationList } from '../scripts/archive-utils.mjs';
 import type { ReleaseSignature } from './types.js';
 import { LoginThrottle, clientAddress, sourceKey } from './login-throttle.js';
-import { applyRolloutPolicy } from './rollout.js';
+import { applyRolloutPolicy, healthySince } from './rollout.js';
 import { getConnInfo } from '@hono/node-server/conninfo';
 import { Release as BrowserRelease, PinnedRelease, CreateSkill, UpdateSkill, UploadRelease, UploadArchiveQuery, SetReleaseAdvisory, SetReleaseSignature, UpdateTarget, PromoteRelease, EnrollTarget, TargetQuery, ReceiptQuery, PublishRevocations, SignedRevocationList, RevocationsPublished, TransparencyHead, TransparencyEntries, TransparencyEntriesQuery, SignatureOverview, ReceiptRevocation } from './browser-contracts.js';
 
@@ -309,10 +309,15 @@ app.post('/v1/agent/receipts/:target', async (c) => {
     if (!parsed.success) throw new HTTPException(400, { message: 'revocations must be an array of at most 1000 refused releases' });
     revocations = parsed.data;
   }
-  store.recordReceipt(target, { status, skills: clean, ...(changed ? { changed } : {}), ...(revocations ? { revocations } : {}), receivedAt: new Date().toISOString(), attestation: 'agent-reported' });
+  // `healthySince` is the registry's own record of how long this target has reported each release
+  // activated; automatic promotion counts a target only after that has lasted a while.
+  const receivedAt = Date.now();
+  const previous = (store.listReceipts(target) as Array<{ receipt_json: string | null }>)[0]?.receipt_json ?? null;
+  store.recordReceipt(target, { status, skills: clean, ...(changed ? { changed } : {}), ...(revocations ? { revocations } : {}), receivedAt: new Date(receivedAt).toISOString(), attestation: 'agent-reported',
+    healthySince: healthySince(previous, { status, skills: clean }, receivedAt) });
   // Opt-in canary promotion and rollback; a failure here never loses the stored receipt.
   if (config.rollout.promoteAfter !== null || config.rollout.autoRollback) {
-    try { applyRolloutPolicy(config.rollout, target, { status, skills: clean, ...(changed ? { changed } : {}) }); } catch (error) { console.error('rollout policy failed', error); }
+    try { applyRolloutPolicy(config.rollout, target, { status, skills: clean, ...(changed ? { changed } : {}) }, receivedAt); } catch (error) { console.error('rollout policy failed', error); }
   }
   return c.json({ ok: true });
 });
