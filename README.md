@@ -147,9 +147,11 @@ counts by its /64) may fail at most 10 times in 5 minutes across all accounts (`
 only hold that account's next attempts for up to 2 seconds before the password is checked, so
 nobody can keep an administrator with the right password out. Configure PAM `faillock` (or the
 host's equivalent) if the host itself should lock accounts. Behind a reverse proxy, list it in `HIVE_SKILLS_TRUSTED_PROXIES` (comma-separated IP
-addresses, CIDR ranges such as `10.0.0.0/8`, or `loopback`, `private`, `linklocal`) so the client
-address is taken from `X-Forwarded-For` (ports are ignored); from any other peer that header is
-ignored.
+addresses, CIDR ranges such as `10.0.0.0/8`, IPv4 wildcards such as `10.*.*.*`, or `loopback`,
+`private`, `linklocal`) so the client address is taken from `X-Forwarded-For` (ports are
+ignored); from any other peer that header is ignored. Write an IPv4 range in IPv4 form
+(`10.0.0.0/8`, not `::ffff:10.0.0.0/8`, which is refused at startup); an IPv6 range covers IPv6
+peers only.
 Every refused sign-in is audited as `login.failed` (exported as `session.login_failed`) with the
 account, client address and throttle state.
 
