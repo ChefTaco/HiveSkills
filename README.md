@@ -351,6 +351,16 @@ gateway and fail the sync; from then on they are refused like any unsigned relea
 release is signed. On the registry, `HIVE_SKILLS_REQUIRE_SIGNED_RELEASES=true` refuses new unsigned
 uploads but leaves existing releases and their channels as they are.
 
+### Refusing older releases on a host
+
+By default the bridge installs whatever release the manifest names, including an older one: that
+is how a rollback on the registry (by hand, or the automatic canary rollback) reaches agent hosts.
+Set `HIVE_SKILLS_VERSION_DECREASE=refuse` in `bridge.env` to make a host fail its sync, before
+anything is downloaded or installed, when the manifest would replace an installed skill with a
+lower version. A registry, or a replayed manifest, then cannot move that host back to a superseded
+release. For an intended rollback, run the sync once with `HIVE_SKILLS_VERSION_DECREASE=allow`.
+Versions are compared by their three numbers; a release with the same bytes is never refused.
+
 ### Revocations
 
 A signature stays valid after its key leaks, and a release stays signed after it turns out to be

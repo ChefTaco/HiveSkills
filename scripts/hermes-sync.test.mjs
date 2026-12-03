@@ -590,6 +590,44 @@ test('an unusable manifest or unreadable metadata does not keep a revoked instal
   } finally { rmSync(r.f.root, { recursive: true, force: true }); }
 });
 
+test('with version decreases refused, an older release never replaces an installed skill', async () => {
+  const f = fixture();
+  try {
+    const bytes = f.pack();
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    const older = Buffer.concat([bytes, Buffer.from('older build')]);
+    const entry = (version, digest = sha256) => ({ slug: 'fixture', version, sha256: digest, archiveUrl: `https://registry.test/v1/skills/fixture/releases/${version}/archive` });
+    let skills = [entry('1.2.0')]; let downloads = 0;
+    const fetchImpl = async (url) => {
+      if (new URL(url).pathname.endsWith('/manifest')) return Response.json({ schemaVersion: 1, skills });
+      downloads++;
+      return new Response(bytes);
+    };
+    const options = { registry: 'https://registry.test', hermesHome: join(f.root, 'hermes'), hermesVersion: '2.4.0', fetchImpl, restart: () => {}, versionDecrease: 'refuse' };
+    await syncSkills(options);
+    const statePath = join(options.hermesHome, 'skills/registry/.hive-skills-state.json');
+    assert.equal(JSON.parse(readFileSync(statePath, 'utf8')).skills.fixture.version, '1.2.0');
+    // The registry (or a replayed manifest) now offers an older release with other bytes.
+    skills = [entry('1.1.0', createHash('sha256').update(older).digest('hex'))];
+    downloads = 0;
+    await assert.rejects(syncSkills(options), /Refused to replace installed skills with older releases: fixture 1\.2\.0 -> 1\.1\.0/);
+    assert.equal(downloads, 0, 'nothing was downloaded');
+    assert.equal(JSON.parse(readFileSync(statePath, 'utf8')).skills.fixture.version, '1.2.0');
+    assert.ok(existsSync(join(options.hermesHome, 'skills/registry/fixture/SKILL.md')));
+    // The same version again, and a newer one, are still accepted.
+    skills = [entry('1.2.0')];
+    await syncSkills(options);
+    skills = [entry('1.3.0')];
+    await syncSkills(options);
+    assert.equal(JSON.parse(readFileSync(statePath, 'utf8')).skills.fixture.version, '1.3.0');
+    // Unset, the bridge follows the manifest as before; any other value is refused.
+    skills = [entry('1.1.0')];
+    await syncSkills({ ...options, versionDecrease: undefined });
+    assert.equal(JSON.parse(readFileSync(statePath, 'utf8')).skills.fixture.version, '1.1.0');
+    await assert.rejects(syncSkills({ ...options, versionDecrease: 'sometimes' }), /HIVE_SKILLS_VERSION_DECREASE must be allow or refuse/);
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
 test('an enrolled target names itself when it downloads an archive', async () => {
   const f = fixture();
   try {

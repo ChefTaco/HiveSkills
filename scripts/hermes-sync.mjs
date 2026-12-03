@@ -45,10 +45,11 @@ export async function restartGateway({ run = spawnSync, sleep = (ms) => new Prom
   if (before !== null && afterwards !== null && afterwards > before) throw new Error('Hermes gateway restarted again after the restart');
 }
 
-export async function syncSkills({ registry, hermesHome = resolve(homedir(), '.hermes'), fetchImpl = fetch, target, token, frozenManifest, publisherKeys = new Map(), unsignedInstalled = 'report', revocationKeys = new Map(), revokedInstalled = 'quarantine', minRevocationSequence = 0, now = () => Date.now(), hermesVersion = detectHermesVersion(), checkpoint = () => {}, restart = () => restartGateway() }) {
+export async function syncSkills({ registry, hermesHome = resolve(homedir(), '.hermes'), fetchImpl = fetch, target, token, frozenManifest, publisherKeys = new Map(), unsignedInstalled = 'report', revocationKeys = new Map(), revokedInstalled = 'quarantine', minRevocationSequence = 0, versionDecrease = 'allow', now = () => Date.now(), hermesVersion = detectHermesVersion(), checkpoint = () => {}, restart = () => restartGateway() }) {
   if (unsignedInstalled !== 'report' && unsignedInstalled !== 'quarantine') throw new Error('HIVE_SKILLS_UNSIGNED_INSTALLED must be report or quarantine');
   if (revokedInstalled !== 'report' && revokedInstalled !== 'quarantine') throw new Error('HIVE_SKILLS_REVOKED_INSTALLED must be quarantine or report');
   if (!Number.isSafeInteger(minRevocationSequence) || minRevocationSequence < 0) throw new Error('HIVE_SKILLS_MIN_REVOCATION_SEQUENCE must be a non-negative integer');
+  if (versionDecrease !== 'allow' && versionDecrease !== 'refuse') throw new Error('HIVE_SKILLS_VERSION_DECREASE must be allow or refuse');
   if (minRevocationSequence > 0 && !revocationKeys.size) throw new Error('HIVE_SKILLS_MIN_REVOCATION_SEQUENCE needs HIVE_SKILLS_REVOCATION_KEYS');
   const origin = new URL(registry);
   if (origin.protocol !== 'https:' || origin.username || origin.password || origin.search || origin.hash) throw new Error('Registry requires a plain HTTPS URL');
@@ -255,6 +256,17 @@ export async function syncSkills({ registry, hermesHome = resolve(homedir(), '.h
       throw new Error(`Refused revoked releases: ${revokedInstall.map(describe).join(', ')}`);
     }
     if (signatureFindings.refused.length) throw new Error(`Skill ${signatureFindings.refused.join(', ')} has no valid signature from a pinned publisher key`);
+    // With HIVE_SKILLS_VERSION_DECREASE=refuse, a manifest that would replace an installed skill with
+    // an older version fails the sync before anything is installed, so a registry (or a replayed
+    // manifest) cannot move this host back to a superseded release. An intended rollback is then run
+    // once with the setting at allow.
+    if (versionDecrease === 'refuse') {
+      const older = offered.filter((skill) => {
+        const installed = prior.skills?.[skill.slug]?.version;
+        return needsInstall(skill) && versionParts(installed) && versionParts(skill.version) && compareVersions(skill.version, installed) < 0;
+      });
+      if (older.length) throw new Error(`Refused to replace installed skills with older releases: ${older.map((skill) => `${skill.slug} ${prior.skills[skill.slug].version} -> ${skill.version}`).join(', ')}; set HIVE_SKILLS_VERSION_DECREASE=allow for an intended rollback`);
+    }
     // `pendingChanges` lists the skills installed since the gateway last restarted cleanly, carried
     // across runs while a restart is pending, so a failed restart is attributed to them only.
     const next = { registry: origin.href, skills: { ...prior.skills }, restartPending: prior.restartPending === true, pendingChanges: prior.restartPending === true && Array.isArray(prior.pendingChanges) ? prior.pendingChanges.filter(safeSlug) : [], ...(publisherKeys.size ? { verifiedSignatures } : {}), ...(prior.revocations ? { revocations: prior.revocations } : {}) };
@@ -320,5 +332,5 @@ export async function syncSkills({ registry, hermesHome = resolve(homedir(), '.h
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  await syncSkills({ registry: process.env.HIVE_SKILLS_URL, hermesHome: process.env.HERMES_HOME, target: process.env.HIVE_SKILLS_TARGET, token: process.env.HIVE_SKILLS_TARGET_TOKEN, frozenManifest: process.env.HIVE_SKILLS_FROZEN_MANIFEST ? JSON.parse(process.env.HIVE_SKILLS_FROZEN_MANIFEST) : undefined, publisherKeys: parsePublisherKeys(process.env.HIVE_SKILLS_PUBLISHER_KEYS), unsignedInstalled: process.env.HIVE_SKILLS_UNSIGNED_INSTALLED || 'report', revocationKeys: parsePublisherKeys(process.env.HIVE_SKILLS_REVOCATION_KEYS), revokedInstalled: process.env.HIVE_SKILLS_REVOKED_INSTALLED || 'quarantine', minRevocationSequence: process.env.HIVE_SKILLS_MIN_REVOCATION_SEQUENCE ? Number(process.env.HIVE_SKILLS_MIN_REVOCATION_SEQUENCE) : 0 });
+  await syncSkills({ registry: process.env.HIVE_SKILLS_URL, hermesHome: process.env.HERMES_HOME, target: process.env.HIVE_SKILLS_TARGET, token: process.env.HIVE_SKILLS_TARGET_TOKEN, frozenManifest: process.env.HIVE_SKILLS_FROZEN_MANIFEST ? JSON.parse(process.env.HIVE_SKILLS_FROZEN_MANIFEST) : undefined, publisherKeys: parsePublisherKeys(process.env.HIVE_SKILLS_PUBLISHER_KEYS), unsignedInstalled: process.env.HIVE_SKILLS_UNSIGNED_INSTALLED || 'report', revocationKeys: parsePublisherKeys(process.env.HIVE_SKILLS_REVOCATION_KEYS), revokedInstalled: process.env.HIVE_SKILLS_REVOKED_INSTALLED || 'quarantine', minRevocationSequence: process.env.HIVE_SKILLS_MIN_REVOCATION_SEQUENCE ? Number(process.env.HIVE_SKILLS_MIN_REVOCATION_SEQUENCE) : 0, versionDecrease: process.env.HIVE_SKILLS_VERSION_DECREASE || 'allow' });
 }

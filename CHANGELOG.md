@@ -10,6 +10,12 @@
   public, as documented. The Hermes bridge now presents its target and token when it downloads
   an archive, which the setting needs and which changes nothing while it is off.
 
+- Hermes bridge: `HIVE_SKILLS_VERSION_DECREASE=refuse` in `bridge.env` (default `allow`) fails
+  the sync when the manifest would replace an installed skill with a lower version, so the
+  registry cannot move that host back to a superseded release. With it set, a rollback made on
+  the registry (including the automatic canary rollback) does not reach the host until the sync
+  is run once with `allow`.
+
 ### Security
 
 - Automatic canary promotion can no longer be triggered by one target's receipts. With
