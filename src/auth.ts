@@ -30,6 +30,14 @@ export function createOsAuthenticator(spawnPam: typeof spawn = spawn, maxConcurr
 
 export const authenticateOsUser = createOsAuthenticator();
 
+/**
+ * Password sign-in for the configured administrators only. Any other name is refused without
+ * asking PAM, so this endpoint cannot be used to test the password of another OS account.
+ */
+export function createAdminAuthenticator(adminUsers: ReadonlySet<string>, authenticate: (username: string, password: string) => Promise<boolean> = authenticateOsUser): (username: string, password: string) => Promise<boolean> {
+  return async (username, password) => adminUsers.has(username) && await authenticate(username, password);
+}
+
 export const createSession = (username: string): string => {
   const id = randomBytes(32).toString('base64url');
   const expiresAt = new Date(Date.now() + 12 * 60 * 60 * 1000).toISOString();

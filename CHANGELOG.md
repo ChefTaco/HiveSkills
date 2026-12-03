@@ -10,8 +10,20 @@
   A receipt now counts, for promotion and for automatic rollback, only for the skills its
   target is assigned.
 
+- OS-account sign-in (source installs) asks PAM only for the accounts in
+  `HIVE_SKILLS_ADMIN_USERS`. Before, `POST /auth/login` tested the password of any OS account
+  name it was given.
+- The sign-in throttle can no longer lock an account out. A failed attempt used to make the
+  account wait 15 seconds for every client, so anyone who knew an administrator's name could
+  keep that account refused. The wait now applies to the same account from the same client
+  address; failures from other addresses only hold the account's next attempts for up to 2
+  seconds before the password is checked.
+
 ### Upgrade notes
 
+- OS accounts that are not in `HIVE_SKILLS_ADMIN_USERS` can no longer sign in at
+  `POST /auth/login` (their session could only read `GET /auth/me`). Administrators, their
+  passwords and existing sessions are unaffected.
 - `HIVE_SKILLS_CANARY_PROMOTE_AFTER=1` now behaves as `2`: a fleet with a single canary target
   is no longer promoted automatically (promote by hand, or enroll a second canary target).
   Every automatic promotion also waits until the counted targets have reported the release

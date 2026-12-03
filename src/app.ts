@@ -20,7 +20,7 @@ import { HTTPException } from 'hono/http-exception';
 import type { Context, MiddlewareHandler } from 'hono';
 import { config } from './config.js';
 import { persistArchive, assertSkillId, removeArchive } from './archive.js';
-import { authenticateOsUser, createSession, readAuth, removeSession, sessionCookie, validUsername } from './auth.js';
+import { createAdminAuthenticator, createSession, readAuth, removeSession, sessionCookie, validUsername } from './auth.js';
 import { store, deploymentJournal, ReleaseRefusedError, RevocationSequenceError } from './db.js';
 import { requireMagnusExecutor, executeMagnusJob, journalStatus, magnusExecutorConfiguration } from './magnus-deployment.js';
 import { type Publication } from './deployment-journal.js';
@@ -44,6 +44,8 @@ const app = new Hono<{ Variables: Variables }>();
 const verifyIdentity = configuredOathweaveVerifier();
 const accountLinks=parseAccountLinks(process.env.HIVESKILLS_OATHWEAVE_IDENTITIES_JSON??'[]');
 const loginThrottle = new LoginThrottle();
+// Only configured administrators can sign in with an OS password; no other account reaches PAM.
+const authenticateAdmin = createAdminAuthenticator(config.adminUsers);
 const channels = ['stable', 'canary'] as const;
 
 const asObject = (value: unknown): JsonObject =>
@@ -424,6 +426,7 @@ app.post('/auth/login', async (c) => {
   // A name no OS account can have never reaches PAM, so it must not occupy a throttle slot either.
   if (!validUsername(username)) throw new HTTPException(401, { message: 'OS authentication failed' });
   // The audit names the client address; the throttle counts its key (an IPv6 client by its /64).
+  // Refusals are keyed on the source address, alone or with the account, never on the account alone.
   const source = requestSource(c);
   const throttleKey = sourceKey(source);
   const refusal = loginThrottle.refusal(username, throttleKey);
@@ -432,12 +435,16 @@ app.post('/auth/login', async (c) => {
     if (refusal.first) store.audit(username, 'login.failed', 'session', { username, source, throttled: true, throttle: refusal.reason, retryAfterSeconds: refusal.retryAfterSeconds });
     throw rateLimited(refusal.retryAfterSeconds);
   }
-  if (!await authenticateOsUser(username, password)) {
+  // Failed attempts on this account from other addresses slow this one down a little; they never
+  // refuse it, so nobody can keep an administrator with the right password out.
+  const slowdown = config.adminUsers.has(username) ? loginThrottle.slowdownMs(username, throttleKey) : 0;
+  if (slowdown > 0) await new Promise((resolve) => setTimeout(resolve, slowdown));
+  if (!await authenticateAdmin(username, password)) {
     const state = loginThrottle.failed(username, throttleKey);
     store.audit(username, 'login.failed', 'session', { username, source, throttled: false, accountDelaySeconds: state.accountDelaySeconds, sourceFailures: state.sourceFailures });
     throw new HTTPException(401, { message: 'OS authentication failed' });
   }
-  loginThrottle.succeeded(username);
+  loginThrottle.succeeded(username, throttleKey);
   const token = createSession(username);
   c.header('Set-Cookie', sessionCookie(token));
   store.audit(username, 'login', 'session', {});

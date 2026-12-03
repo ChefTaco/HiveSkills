@@ -138,12 +138,15 @@ The service listens on a dedicated TLS port (default `4030`) and does not mint c
 
 `HIVE_SKILLS_SESSION_SECRET` (at least 32 characters) is required. Only a non-production instance bound to a loopback address falls back to an ephemeral random secret, with a warning; its sessions end on restart.
 
-`scripts/deploy-hive-skills.sh` preserves `/opt/hive-skills/shared/.env`, installs the PAM policy and `hive-skills.service`, and activates a health-gated release. New hosts require their own env file; existing hosts retain their own state. `HIVE_SKILLS_ADMIN_USERS` lists the OS accounts allowed to administer the registry (there is no default); authentication is checked through PAM against the host OS account, and the registry stores only the SHA-256 of each session id, never an OS password.
+`scripts/deploy-hive-skills.sh` preserves `/opt/hive-skills/shared/.env`, installs the PAM policy and `hive-skills.service`, and activates a health-gated release. New hosts require their own env file; existing hosts retain their own state. `HIVE_SKILLS_ADMIN_USERS` lists the OS accounts allowed to administer the registry (there is no default); authentication is checked through PAM against the host OS account, and the registry stores only the SHA-256 of each session id, never an OS password. Only the accounts in that list can sign in: a sign-in for any other name is refused without asking PAM, so the endpoint cannot be used to test other OS accounts' passwords.
 
-Sign-in is throttled, not locked out: after a failed attempt an account waits 15 seconds, and one
-client address (an IPv6 client counts by its /64) may fail at most 10 times in 5 minutes across all
-accounts (`429` with `Retry-After`). Configure PAM `faillock` (or the host's equivalent) for the real
-account lockout. Behind a reverse proxy, list it in `HIVE_SKILLS_TRUSTED_PROXIES` (comma-separated IP
+Sign-in is throttled, not locked out, and only failed attempts count. After a failed attempt the
+same account from the same client address waits 15 seconds, and one client address (an IPv6 client
+counts by its /64) may fail at most 10 times in 5 minutes across all accounts (`429` with
+`Retry-After`). Failed attempts on an account from other addresses never refuse a sign-in; they
+only hold that account's next attempts for up to 2 seconds before the password is checked, so
+nobody can keep an administrator with the right password out. Configure PAM `faillock` (or the
+host's equivalent) if the host itself should lock accounts. Behind a reverse proxy, list it in `HIVE_SKILLS_TRUSTED_PROXIES` (comma-separated IP
 addresses, CIDR ranges such as `10.0.0.0/8`, or `loopback`, `private`, `linklocal`) so the client
 address is taken from `X-Forwarded-For` (ports are ignored); from any other peer that header is
 ignored.

@@ -12,7 +12,7 @@ chmodSync(deployScript, 0o700);
 process.env.HIVE_AUTO_MIGRATE = 'true';
 process.env.HIVE_SKILLS_DATA_DIR = temporary;
 process.env.HIVE_SKILLS_SESSION_SECRET = 'obviously-fake-login-audit-secret-0123456789';
-process.env.HIVE_SKILLS_ADMIN_USERS = 'admin';
+process.env.HIVE_SKILLS_ADMIN_USERS = 'admin,fixture-admin-account';
 process.env.HIVE_SKILLS_PUBLIC_URL = 'https://skills.example.com';
 process.env.HIVE_SKILLS_TARGETS = 'agent-1=deploy@agent-1.example.com';
 process.env.HIVE_SKILLS_DEPLOY_SCRIPT = deployScript;
@@ -110,22 +110,71 @@ test('IPv6 clients are throttled by their /64', () => {
   assert.equal(throttle.sourceKey('unknown'), 'unknown');
 });
 
-test('a full account table forgets the oldest delay instead of refusing everyone', () => {
+test('a full delay table forgets the oldest delay instead of refusing everyone', () => {
   let now = 1_000_000;
   const limiter = new throttle.LoginThrottle(() => now);
-  for (let index = 0; index < throttle.MAX_ACCOUNTS; index++) limiter.failed(`flood-${index}`, `source-${index % 1000}`);
+  for (let index = 0; index < throttle.MAX_ACCOUNTS; index++) limiter.failed(`flood-${index}`, `source-${index % 2000}`);
   // A legitimate account that never failed may still try.
   assert.equal(limiter.refusal('legitimate', 'source-legit'), undefined);
   limiter.failed('legitimate', 'source-legit');
   assert.equal(limiter.refusal('legitimate', 'source-legit')?.reason, 'account');
-  // The oldest flood entry made room; the newest is still delayed.
-  assert.equal(limiter.refusal('flood-0', 'source-legit'), undefined);
-  assert.equal(limiter.refusal(`flood-${throttle.MAX_ACCOUNTS - 1}`, 'source-legit')?.reason, 'account');
-  // A repeated failure moves the account to the back, so it is not the next to be forgotten.
-  limiter.failed('flood-1', 'source-legit');
+  // The oldest flood entry made room; the newest is still delayed for the source that failed.
+  assert.equal(limiter.refusal('flood-0', 'source-0'), undefined);
+  assert.equal(limiter.refusal(`flood-${throttle.MAX_ACCOUNTS - 1}`, `source-${(throttle.MAX_ACCOUNTS - 1) % 2000}`)?.reason, 'account');
+  // A repeated failure moves the pair to the back, so it is not the next to be forgotten.
+  limiter.failed('flood-1', 'source-1');
   limiter.failed('another', 'source-legit');
-  assert.equal(limiter.refusal('flood-1', 'source-legit')?.reason, 'account');
-  assert.equal(limiter.refusal('flood-2', 'source-legit'), undefined);
+  assert.equal(limiter.refusal('flood-1', 'source-1')?.reason, 'account');
+  assert.equal(limiter.refusal('flood-2', 'source-2'), undefined);
+});
+
+test('failed sign-ins from other addresses never refuse an account, they only slow it down a little', async () => {
+  let now = 1_000_000;
+  const limiter = new throttle.LoginThrottle(() => now);
+  // Many addresses keep failing the same account, each within its own source limit.
+  for (let round = 0; round < 3; round++) {
+    for (let index = 0; index < 50; index++) limiter.failed('admin', `attacker-${index}`);
+    now += throttle.ACCOUNT_DELAY_MS;
+  }
+  // The owner's address is never refused, whatever the others did; the wait is bounded.
+  assert.equal(limiter.refusal('admin', 'owner-address'), undefined);
+  assert.equal(limiter.slowdownMs('admin', 'owner-address'), throttle.ACCOUNT_SLOWDOWN_MAX_MS);
+  assert.ok(throttle.ACCOUNT_SLOWDOWN_MAX_MS <= 2_000);
+  // The owner's own mistakes delay only the owner's address, and add nothing to its slowdown.
+  const quiet = new throttle.LoginThrottle(() => now);
+  quiet.failed('admin', 'owner-address');
+  assert.equal(quiet.slowdownMs('admin', 'owner-address'), 0);
+  assert.equal(quiet.slowdownMs('admin', 'elsewhere'), throttle.ACCOUNT_SLOWDOWN_STEP_MS);
+  assert.equal(quiet.refusal('admin', 'owner-address')?.reason, 'account');
+  assert.equal(quiet.refusal('admin', 'elsewhere'), undefined);
+  // A successful sign-in clears the slowdown; the slowdown also ends with its window.
+  limiter.succeeded('admin', 'owner-address');
+  assert.equal(limiter.slowdownMs('admin', 'owner-address'), 0);
+  limiter.failed('admin', 'attacker-0');
+  now += throttle.ACCOUNT_WINDOW_MS;
+  assert.equal(limiter.slowdownMs('admin', 'owner-address'), 0);
+
+  // Over HTTP: an address that keeps failing the administrator is refused; another address is not.
+  assert.equal((await login('fixture-admin-account', '198.51.100.60')).status, 401);
+  assert.equal((await login('fixture-admin-account', '198.51.100.60')).status, 429);
+  const elsewhere = await login('fixture-admin-account', '198.51.100.61');
+  assert.equal(elsewhere.status, 401, 'the attempt reached the password check instead of being refused');
+});
+
+test('only configured administrators reach the password check', async () => {
+  const { createAdminAuthenticator } = await import('./auth.js');
+  const asked: string[] = [];
+  const authenticate = createAdminAuthenticator(new Set(['admin']), async (username) => { asked.push(username); return true; });
+  assert.equal(await authenticate('admin', 'fixture-password'), true);
+  // Another OS account is refused without its password being tested, right or wrong.
+  assert.equal(await authenticate('root', 'fixture-password'), false);
+  assert.equal(await authenticate('fixture-operator', 'fixture-password'), false);
+  assert.deepEqual(asked, ['admin']);
+  // The refusal is still counted and audited like any failed sign-in.
+  const before = auditRows().length;
+  assert.equal((await login('fixture-operator', '198.51.100.70')).status, 401);
+  assert.equal(auditRows().length, before + 1);
+  assert.equal((await login('fixture-operator', '198.51.100.70')).status, 429);
 });
 
 test('throttle delays and windows expire', () => {
