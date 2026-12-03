@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [1.13.0] - 2026-12-03
+
+Security hardening of OS sign-in and automatic rollout, plus two opt-in settings: enrolled-only readers on the registry and a version-decrease guard in the Hermes bridge. No database migration: the storage format stays `managed-format-6`, so a suite upgrade does not need `--allow-migrations` for HiveSkills.
+
 ### Added
 
 - `HIVE_SKILLS_REQUIRE_ENROLLED_TARGET=true` (off by default) serves the agent manifest and
