@@ -54,6 +54,13 @@ const requireSignedReleases = process.env.HIVE_SKILLS_REQUIRE_SIGNED_RELEASES ==
 if (requireSignedReleases && publisherKeys.size === 0) throw new Error('HIVE_SKILLS_REQUIRE_SIGNED_RELEASES needs HIVE_SKILLS_PUBLISHER_KEYS');
 const revocationKeys = parsePublisherKeys(process.env.HIVE_SKILLS_REVOCATION_KEYS);
 
+/** `HIVE_SKILLS_REQUIRE_ENROLLED_TARGET`: true or false (the default). */
+export function parseRequireEnrolledTarget(value: string | undefined): boolean {
+  const raw = value?.trim();
+  if (raw && raw !== 'true' && raw !== 'false') throw new Error('HIVE_SKILLS_REQUIRE_ENROLLED_TARGET must be true or false');
+  return raw === 'true';
+}
+
 const adminUsers = new Set((process.env.HIVE_SKILLS_ADMIN_USERS ?? '').split(',').map((value) => value.trim()).filter(Boolean));
 if (adminUsers.size === 0) console.warn('HIVE_SKILLS_ADMIN_USERS is empty; no account can administer the registry.');
 
@@ -83,6 +90,12 @@ export const config = {
   revocationKeys,
   /** The registry's transparency log signing key (PKCS#8 PEM), created on first use when missing. */
   transparencyKeyFile: resolve(process.env.HIVE_SKILLS_TRANSPARENCY_KEY_FILE?.trim() || resolve(dataDir, 'transparency-log-key.pem')),
+  /**
+   * Opt-in: the agent manifest and release archives are served only to an enrolled target (its
+   * archives limited to the skills it is assigned) or a registry administrator. Off by default,
+   * when promoted releases are public.
+   */
+  requireEnrolledTarget: parseRequireEnrolledTarget(process.env.HIVE_SKILLS_REQUIRE_ENROLLED_TARGET),
   /** Opt-in canary promotion and rollback (src/rollout.ts). */
   rollout: parseRolloutPolicyEnv(process.env),
 } as const;

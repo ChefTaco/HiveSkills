@@ -196,7 +196,7 @@ step with the code).
 - `GET /healthz` – unauthenticated readiness (`GET /health/ready` returns the suite-standard body; `GET /health/live` is liveness). All three bodies list `capabilities`, the suite service capabilities this build provides (`skills.pinned-release.v1`, `skills.revocations.v1`, `skills.transparency-log.v1`)
 - `GET /v1/skills` / `GET /v1/skills/:slug` – public catalog
 - `GET /v1/agent/manifest` – Hermes pull manifest; `POST /v1/agent/receipts/:target` – the bridge's install receipt
-- `GET /v1/skills/:slug/releases/:version/archive[?channel=canary]` – archive payload with `X-Content-SHA256`; public only for the release currently promoted on that channel (default `stable`), any other release needs a pinned-release reader (see below)
+- `GET /v1/skills/:slug/releases/:version/archive[?channel=canary]` – archive payload with `X-Content-SHA256`; public only for the release currently promoted on that channel (default `stable`), any other release needs a pinned-release reader (see below); with `HIVE_SKILLS_REQUIRE_ENROLLED_TARGET=true` every archive and the manifest need an enrolled target or an administrator
 - `GET /v1/skills/:slug/releases/:version` – metadata of one release by exact version for a pinned-release reader
 - `POST /auth/login`, `POST /auth/logout`, `GET /auth/me` – PAM-backed OS sign-in and the current session
 - `GET /admin/skills`, `POST /admin/skills`, `PATCH /admin/skills/:slug`, `DELETE /admin/skills/:slug`
@@ -235,6 +235,20 @@ points at channel-scoped archive URLs. Unpromoted, superseded and withdrawn
 releases cannot be downloaded anonymously. Promoted archives remain public within the
 registry's network boundary: target skill lists select distribution, they are
 not an archive confidentiality boundary.
+
+To make them one, set `HIVE_SKILLS_REQUIRE_ENROLLED_TARGET=true` (off by default). The agent
+manifest and every release archive, promoted ones included, are then served only to an enrolled
+target that presents `?target=` and its bearer token, or to a registry administrator. A target
+enrolled with a skill list gets `403` for the archive of a skill outside it. Anonymous requests get
+`401`. The catalog (`GET /v1/skills`, `GET /v1/skills/:slug`: names, descriptions, promoted
+version and digest) stays public. Before turning it on:
+
+- redeploy the Hermes bridge on every agent host (`scripts/deploy-hermes-agent.sh`): the bridge
+  now names its target on archive downloads, and an older bridge downloads anonymously;
+- make sure every host has an enrollment (`HIVE_SKILLS_TARGET` and `HIVE_SKILLS_TARGET_TOKEN` in
+  `bridge.env`): a bridge without one can no longer read the manifest;
+- check every other reader of promoted archives. A Magnus that installs promoted skill releases
+  without presenting its HiveSkills target is refused once the setting is on.
 
 ### Pinned releases
 

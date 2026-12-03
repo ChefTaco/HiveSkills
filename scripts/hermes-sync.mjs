@@ -264,7 +264,12 @@ export async function syncSkills({ registry, hermesHome = resolve(homedir(), '.h
       next.skills[skill.slug] = { version: skill.version, sha256: skill.sha256 };
       if (!needsInstall(skill)) continue;
       if (existsSync(destination) && !prior.skills?.[skill.slug]) throw new Error("Refusing to replace an unmanaged skill");
-      const bytes = await boundedResponse(await fetchImpl(skill.archiveUrl, { redirect: 'error', signal: AbortSignal.timeout(60_000) }), MAX_ARCHIVE_BYTES);
+      // An enrolled target identifies itself on the download too, so a registry that serves archives
+      // only to enrolled targets (HIVE_SKILLS_REQUIRE_ENROLLED_TARGET) accepts it. The URL was checked
+      // above to be this registry's own archive path, so the token goes nowhere else.
+      const download = new URL(skill.archiveUrl);
+      if (target) download.searchParams.set('target', target);
+      const bytes = await boundedResponse(await fetchImpl(download.href, { ...(target ? { headers: { authorization: `Bearer ${token}` } } : {}), redirect: 'error', signal: AbortSignal.timeout(60_000) }), MAX_ARCHIVE_BYTES);
       if (createHash('sha256').update(bytes).digest('hex') !== skill.sha256) throw new Error('Archive checksum mismatch');
       const staging = resolve(control, skill.slug + '.incoming');
       const backup = resolve(control, skill.slug + '.previous');

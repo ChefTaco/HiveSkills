@@ -254,6 +254,8 @@ app.get('/v1/agent/manifest', (c) => {
   const hermesVersion = c.req.query('hermes_version');
   const policy = target ? store.authenticateTarget(target, bearer(c.req.header('authorization'))) : null;
   if (target && !policy) throw new HTTPException(401, { message: 'Target enrollment required' });
+  // Opt-in: no anonymous manifest.
+  if (config.requireEnrolledTarget && !policy) throw new HTTPException(401, { message: 'Target enrollment required' });
   if (hermesVersion) {
     try {
       parseVersion(hermesVersion);
@@ -397,7 +399,8 @@ app.get('/v1/skills/:slug/releases/:version', async (c) => {
   }));
 });
 
-// The release promoted on the requested channel stays public, as before. Any other immutable release of
+// The release promoted on the requested channel is public unless HIVE_SKILLS_REQUIRE_ENROLLED_TARGET
+// is set, when it needs a pinned-release reader too. Any other immutable release of
 // an enabled skill is served to a pinned-release reader (skills.pinned-release.v1); anonymous callers
 // still see unpromoted, superseded and withdrawn releases as missing.
 app.get('/v1/skills/:slug/releases/:version/archive', async (c) => {
@@ -405,7 +408,11 @@ app.get('/v1/skills/:slug/releases/:version/archive', async (c) => {
   const version = c.req.param('version');
   const skill = store.getSkill(skillSlug);
   const promoted = store.channelRelease(channelParam(c.req.query('channel')), skillSlug);
-  if (skill?.enabled && promoted?.version === version) return archiveResponse(c, promoted);
+  if (skill?.enabled && promoted?.version === version) {
+    // Opt-in: even a promoted release goes only to a target assigned the skill, or an administrator.
+    if (config.requireEnrolledTarget) await requirePinnedReader(c, skillSlug);
+    return archiveResponse(c, promoted);
+  }
   const credentials = c.req.query('target') !== undefined || c.req.header('authorization') !== undefined || readAuth(c.req.header('cookie')) !== undefined;
   if (!credentials) throw new HTTPException(404, { message: 'Release archive not found' });
   await requirePinnedReader(c, skillSlug);

@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- `HIVE_SKILLS_REQUIRE_ENROLLED_TARGET=true` (off by default) serves the agent manifest and
+  every release archive only to an enrolled target or a registry administrator, and refuses a
+  target the archive of a skill outside its skill list. Without it promoted releases stay
+  public, as documented. The Hermes bridge now presents its target and token when it downloads
+  an archive, which the setting needs and which changes nothing while it is off.
+
 ### Security
 
 - Automatic canary promotion can no longer be triggered by one target's receipts. With
@@ -21,6 +29,10 @@
 
 ### Upgrade notes
 
+- Before setting `HIVE_SKILLS_REQUIRE_ENROLLED_TARGET=true`, redeploy the Hermes bridge on every
+  agent host and give every reader an enrollment: older bridges, bridges without a target and
+  any service that downloads promoted archives without a target get `401` once it is on. The
+  README lists the steps. Leaving the setting unset needs no action.
 - OS accounts that are not in `HIVE_SKILLS_ADMIN_USERS` can no longer sign in at
   `POST /auth/login` (their session could only read `GET /auth/me`). Administrators, their
   passwords and existing sessions are unaffected.

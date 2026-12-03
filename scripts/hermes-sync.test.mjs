@@ -100,7 +100,8 @@ test('canary manifests download from the channel-scoped archive URL', async () =
     };
     const options = { registry: 'https://registry.test', hermesHome: join(f.root, 'hermes'), hermesVersion: '2.4.0', fetchImpl, target: 'agent-1', token: 'tok', restart: () => {} };
     await syncSkills(options);
-    assert.deepEqual(fetched, [base + '?channel=canary']);
+    // The enrolled target names itself on the download as well.
+    assert.deepEqual(fetched, [base + '?channel=canary&target=agent-1']);
     archiveUrl = base;
     await assert.rejects(syncSkills({ ...options, hermesHome: join(f.root, 'other') }), /Unexpected archive origin or path/);
   } finally { rmSync(f.root, { recursive: true, force: true }); }
@@ -587,4 +588,24 @@ test('an unusable manifest or unreadable metadata does not keep a revoked instal
     // The manifest error itself is still reported afterwards.
     await assert.rejects(syncSkills(r.options), /incompatible/);
   } finally { rmSync(r.f.root, { recursive: true, force: true }); }
+});
+
+test('an enrolled target names itself when it downloads an archive', async () => {
+  const f = fixture();
+  try {
+    const bytes = f.pack();
+    const entry = { slug: 'fixture', version: '1.0.0', sha256: createHash('sha256').update(bytes).digest('hex'), archiveUrl: 'https://registry.test/v1/skills/fixture/releases/1.0.0/archive' };
+    const downloads = [];
+    const fetchImpl = async (url, init) => {
+      const path = new URL(url).pathname;
+      if (path.endsWith('/manifest')) return Response.json({ schemaVersion: 1, skills: [entry] });
+      if (path.startsWith('/v1/agent/receipts/')) return Response.json({ ok: true });
+      downloads.push([String(url), init?.headers?.authorization]);
+      return new Response(bytes);
+    };
+    const options = { registry: 'https://registry.test', hermesVersion: '2.4.0', fetchImpl, restart: () => {} };
+    await syncSkills({ ...options, hermesHome: join(f.root, 'enrolled'), target: 'agent-1', token: 'fixture-target-token' });
+    await syncSkills({ ...options, hermesHome: join(f.root, 'anonymous') });
+    assert.deepEqual(downloads, [[entry.archiveUrl + '?target=agent-1', 'Bearer fixture-target-token'], [entry.archiveUrl, undefined]]);
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
 });
