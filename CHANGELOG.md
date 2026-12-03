@@ -36,6 +36,15 @@ Security hardening of OS sign-in and automatic rollout, plus two opt-in settings
   keep that account refused. The wait now applies to the same account from the same client
   address; failures from other addresses only hold the account's next attempts for up to 2
   seconds before the password is checked.
+- The Oathweave key set (`OATHWEAVE_JWKS_URL`) is read with a size limit. The checks of
+  Oathweave user and service tokens read the endpoint's answer whatever its size, so the
+  identity endpoint, or whatever answered in its place, could exhaust the registry's memory.
+  With `@hivemagnus/hive-common` 0.12.1 (was 0.7.0) at most 256 KiB is read and the answer
+  must be a key set; a larger or malformed answer counts as keys unavailable and the token is
+  refused with `401`, as when the endpoint is down. Nothing to configure.
+- `HIVE_SKILLS_TRUSTED_PROXIES`: an IPv6 range no longer trusts IPv4 peers. A range such as
+  `::/0` used to make every IPv4 peer a trusted proxy, whose `X-Forwarded-For` then named the
+  client for the sign-in throttle. IPv4 and IPv6 ranges now match their own family only.
 
 ### Upgrade notes
 
@@ -53,6 +62,15 @@ Security hardening of OS sign-in and automatic rollout, plus two opt-in settings
   second report instead of the first. The settings keep their names and values.
 - Automatic rollback still acts on one target's `restart_failed` receipt, now only for skills
   that target is assigned.
+- `HIVE_SKILLS_TRUSTED_PROXIES` (unset by default): a range written as an IPv4-mapped IPv6
+  address (`::ffff:10.0.0.0/8`) now stops the registry at startup with a message that names
+  the setting; write it in IPv4 form (`10.0.0.0/8`). A single mapped address without a prefix
+  is still accepted. If an IPv6 range was listed to cover IPv4 proxies, list the IPv4 range
+  as well. IPv4 wildcards such as `10.*.*.*` are now accepted.
+- With `@hivemagnus/hive-common` 0.12.1, `details` in the audit export
+  (`GET /v1/audit/export`) masks more: a `name=value` or `name: value` pair whose name ends
+  in a secret word (`node_token=...`) shows `[REDACTED]` in a string value. An Oathweave token
+  whose `act` (delegation) claim is malformed is refused with `401`; Oathweave never issues one.
 
 ## [1.12.1] - 2026-12-02
 

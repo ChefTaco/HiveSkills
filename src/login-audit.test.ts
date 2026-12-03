@@ -101,6 +101,14 @@ test('client addresses honour only trusted proxies', () => {
   // Proxies that append the client port: each client is still its own source.
   assert.equal(throttle.clientAddress('192.0.2.10', '203.0.113.5:51234', trusted), '203.0.113.5');
   assert.equal(throttle.clientAddress('192.0.2.10', '[2001:db8::1]:443', trusted), '2001:db8::1');
+  // An IPv6 range covers IPv6 peers only: `::/0` does not make an IPv4 peer a trusted proxy.
+  const everyIpv6 = throttle.parseTrustedProxies('::/0');
+  assert.equal(throttle.clientAddress('2001:db8::10', '203.0.113.1', everyIpv6), '203.0.113.1');
+  assert.equal(throttle.clientAddress('192.0.2.10', '203.0.113.1', everyIpv6), '192.0.2.10');
+  // An IPv4 range is written in IPv4 form, and an IPv4 wildcard names whole octets.
+  assert.throws(() => throttle.parseTrustedProxies('::ffff:10.0.0.0/8'), /HIVE_SKILLS_TRUSTED_PROXIES.*IPv4 form/);
+  assert.equal(throttle.clientAddress('10.9.8.7', '203.0.113.1', throttle.parseTrustedProxies('10.*.*.*')), '203.0.113.1');
+  assert.throws(() => throttle.parseTrustedProxies('10.*'), /HIVE_SKILLS_TRUSTED_PROXIES/);
 });
 
 test('IPv6 clients are throttled by their /64', () => {
