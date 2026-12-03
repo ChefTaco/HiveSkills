@@ -138,12 +138,15 @@ The service listens on a dedicated TLS port (default `4030`) and does not mint c
 
 `HIVE_SKILLS_SESSION_SECRET` (at least 32 characters) is required. Only a non-production instance bound to a loopback address falls back to an ephemeral random secret, with a warning; its sessions end on restart.
 
-`scripts/deploy-hive-skills.sh` preserves `/opt/hive-skills/shared/.env`, installs the PAM policy and `hive-skills.service`, and activates a health-gated release. New hosts require their own env file; existing hosts retain their own state. `HIVE_SKILLS_ADMIN_USERS` lists the OS accounts allowed to administer the registry (there is no default); authentication is checked through PAM against the host OS account, and the registry stores only the SHA-256 of each session id, never an OS password.
+`scripts/deploy-hive-skills.sh` preserves `/opt/hive-skills/shared/.env`, installs the PAM policy and `hive-skills.service`, and activates a health-gated release. New hosts require their own env file; existing hosts retain their own state. `HIVE_SKILLS_ADMIN_USERS` lists the OS accounts allowed to administer the registry (there is no default); authentication is checked through PAM against the host OS account, and the registry stores only the SHA-256 of each session id, never an OS password. Only the accounts in that list can sign in: a sign-in for any other name is refused without asking PAM, so the endpoint cannot be used to test other OS accounts' passwords.
 
-Sign-in is throttled, not locked out: after a failed attempt an account waits 15 seconds, and one
-client address (an IPv6 client counts by its /64) may fail at most 10 times in 5 minutes across all
-accounts (`429` with `Retry-After`). Configure PAM `faillock` (or the host's equivalent) for the real
-account lockout. Behind a reverse proxy, list it in `HIVE_SKILLS_TRUSTED_PROXIES` (comma-separated IP
+Sign-in is throttled, not locked out, and only failed attempts count. After a failed attempt the
+same account from the same client address waits 15 seconds, and one client address (an IPv6 client
+counts by its /64) may fail at most 10 times in 5 minutes across all accounts (`429` with
+`Retry-After`). Failed attempts on an account from other addresses never refuse a sign-in; they
+only hold that account's next attempts for up to 2 seconds before the password is checked, so
+nobody can keep an administrator with the right password out. Configure PAM `faillock` (or the
+host's equivalent) if the host itself should lock accounts. Behind a reverse proxy, list it in `HIVE_SKILLS_TRUSTED_PROXIES` (comma-separated IP
 addresses, CIDR ranges such as `10.0.0.0/8`, or `loopback`, `private`, `linklocal`) so the client
 address is taken from `X-Forwarded-For` (ports are ignored); from any other peer that header is
 ignored.
@@ -193,7 +196,7 @@ step with the code).
 - `GET /healthz` – unauthenticated readiness (`GET /health/ready` returns the suite-standard body; `GET /health/live` is liveness). All three bodies list `capabilities`, the suite service capabilities this build provides (`skills.pinned-release.v1`, `skills.revocations.v1`, `skills.transparency-log.v1`)
 - `GET /v1/skills` / `GET /v1/skills/:slug` – public catalog
 - `GET /v1/agent/manifest` – Hermes pull manifest; `POST /v1/agent/receipts/:target` – the bridge's install receipt
-- `GET /v1/skills/:slug/releases/:version/archive[?channel=canary]` – archive payload with `X-Content-SHA256`; public only for the release currently promoted on that channel (default `stable`), any other release needs a pinned-release reader (see below)
+- `GET /v1/skills/:slug/releases/:version/archive[?channel=canary]` – archive payload with `X-Content-SHA256`; public only for the release currently promoted on that channel (default `stable`), any other release needs a pinned-release reader (see below); with `HIVE_SKILLS_REQUIRE_ENROLLED_TARGET=true` every archive and the manifest need an enrolled target or an administrator
 - `GET /v1/skills/:slug/releases/:version` – metadata of one release by exact version for a pinned-release reader
 - `POST /auth/login`, `POST /auth/logout`, `GET /auth/me` – PAM-backed OS sign-in and the current session
 - `GET /admin/skills`, `POST /admin/skills`, `PATCH /admin/skills/:slug`, `DELETE /admin/skills/:slug`
@@ -233,6 +236,20 @@ releases cannot be downloaded anonymously. Promoted archives remain public withi
 registry's network boundary: target skill lists select distribution, they are
 not an archive confidentiality boundary.
 
+To make them one, set `HIVE_SKILLS_REQUIRE_ENROLLED_TARGET=true` (off by default). The agent
+manifest and every release archive, promoted ones included, are then served only to an enrolled
+target that presents `?target=` and its bearer token, or to a registry administrator. A target
+enrolled with a skill list gets `403` for the archive of a skill outside it. Anonymous requests get
+`401`. The catalog (`GET /v1/skills`, `GET /v1/skills/:slug`: names, descriptions, promoted
+version and digest) stays public. Before turning it on:
+
+- redeploy the Hermes bridge on every agent host (`scripts/deploy-hermes-agent.sh`): the bridge
+  now names its target on archive downloads, and an older bridge downloads anonymously;
+- make sure every host has an enrollment (`HIVE_SKILLS_TARGET` and `HIVE_SKILLS_TARGET_TOKEN` in
+  `bridge.env`): a bridge without one can no longer read the manifest;
+- check every other reader of promoted archives. A Magnus that installs promoted skill releases
+  without presenting its HiveSkills target is refused once the setting is on.
+
 ### Pinned releases
 
 Releases are immutable, so a definition can pin a skill to an exact version and
@@ -269,12 +286,19 @@ Both rules are off by default and act only on the canary channel's current relea
 receipts canary targets send:
 
 - `HIVE_SKILLS_CANARY_PROMOTE_AFTER=N` promotes the canary release to stable once `N` distinct
-  canary targets report it (exact version and digest) `activated`. A release with an advisory is
-  never promoted automatically.
+  canary targets, and never fewer than two, have each reported it (exact version and digest)
+  `activated` for at least ten minutes without reporting anything else in between. The registry
+  keeps that time itself (`healthySince` in the stored receipt); with the bridge's 15-minute
+  timer a release is promoted on the targets' second report. A setting of `1` behaves as `2`,
+  so a fleet with one canary target is never promoted automatically. A release with an advisory
+  is never promoted automatically.
 - `HIVE_SKILLS_CANARY_AUTO_ROLLBACK=true` puts canary back on the stable release when a canary
   target reports `restart_failed` with the canary release installed by the activation that failed,
   or withdraws canary when stable has no release of that skill. Skills that were already running on
   that target are left alone.
+
+A receipt counts only for the skills its target is assigned: a target enrolled with a skill list
+cannot promote or roll back a release of a skill outside that list.
 
 The Hermes bridge reports both outcomes. After installing changed skills it restarts the gateway
 and, when the gateway was running, checks that it is still active, and was not restarted again by
@@ -326,6 +350,16 @@ the gateway's skills directory (to `~/.hermes/.hive-skills-sync/<slug>.quarantin
 gateway and fail the sync; from then on they are refused like any unsigned release until the
 release is signed. On the registry, `HIVE_SKILLS_REQUIRE_SIGNED_RELEASES=true` refuses new unsigned
 uploads but leaves existing releases and their channels as they are.
+
+### Refusing older releases on a host
+
+By default the bridge installs whatever release the manifest names, including an older one: that
+is how a rollback on the registry (by hand, or the automatic canary rollback) reaches agent hosts.
+Set `HIVE_SKILLS_VERSION_DECREASE=refuse` in `bridge.env` to make a host fail its sync, before
+anything is downloaded or installed, when the manifest would replace an installed skill with a
+lower version. A registry, or a replayed manifest, then cannot move that host back to a superseded
+release. For an intended rollback, run the sync once with `HIVE_SKILLS_VERSION_DECREASE=allow`.
+Versions are compared by their three numbers; a release with the same bytes is never refused.
 
 ### Revocations
 

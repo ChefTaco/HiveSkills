@@ -20,7 +20,7 @@ import { HTTPException } from 'hono/http-exception';
 import type { Context, MiddlewareHandler } from 'hono';
 import { config } from './config.js';
 import { persistArchive, assertSkillId, removeArchive } from './archive.js';
-import { authenticateOsUser, createSession, readAuth, removeSession, sessionCookie, validUsername } from './auth.js';
+import { createAdminAuthenticator, createSession, readAuth, removeSession, sessionCookie, validUsername } from './auth.js';
 import { store, deploymentJournal, ReleaseRefusedError, RevocationSequenceError } from './db.js';
 import { requireMagnusExecutor, executeMagnusJob, journalStatus, magnusExecutorConfiguration } from './magnus-deployment.js';
 import { type Publication } from './deployment-journal.js';
@@ -33,7 +33,7 @@ import { archiveDigest } from './archive-digest.js';
 import { keyRevocation, rawPublicKey, releaseRevocation, verifyReleaseSignature, verifyRevocationList, type RevocationList } from '../scripts/archive-utils.mjs';
 import type { ReleaseSignature } from './types.js';
 import { LoginThrottle, clientAddress, sourceKey } from './login-throttle.js';
-import { applyRolloutPolicy } from './rollout.js';
+import { applyRolloutPolicy, healthySince } from './rollout.js';
 import { getConnInfo } from '@hono/node-server/conninfo';
 import { Release as BrowserRelease, PinnedRelease, CreateSkill, UpdateSkill, UploadRelease, UploadArchiveQuery, SetReleaseAdvisory, SetReleaseSignature, UpdateTarget, PromoteRelease, EnrollTarget, TargetQuery, ReceiptQuery, PublishRevocations, SignedRevocationList, RevocationsPublished, TransparencyHead, TransparencyEntries, TransparencyEntriesQuery, SignatureOverview, ReceiptRevocation } from './browser-contracts.js';
 
@@ -44,6 +44,8 @@ const app = new Hono<{ Variables: Variables }>();
 const verifyIdentity = configuredOathweaveVerifier();
 const accountLinks=parseAccountLinks(process.env.HIVESKILLS_OATHWEAVE_IDENTITIES_JSON??'[]');
 const loginThrottle = new LoginThrottle();
+// Only configured administrators can sign in with an OS password; no other account reaches PAM.
+const authenticateAdmin = createAdminAuthenticator(config.adminUsers);
 const channels = ['stable', 'canary'] as const;
 
 const asObject = (value: unknown): JsonObject =>
@@ -252,6 +254,8 @@ app.get('/v1/agent/manifest', (c) => {
   const hermesVersion = c.req.query('hermes_version');
   const policy = target ? store.authenticateTarget(target, bearer(c.req.header('authorization'))) : null;
   if (target && !policy) throw new HTTPException(401, { message: 'Target enrollment required' });
+  // Opt-in: no anonymous manifest.
+  if (config.requireEnrolledTarget && !policy) throw new HTTPException(401, { message: 'Target enrollment required' });
   if (hermesVersion) {
     try {
       parseVersion(hermesVersion);
@@ -309,10 +313,15 @@ app.post('/v1/agent/receipts/:target', async (c) => {
     if (!parsed.success) throw new HTTPException(400, { message: 'revocations must be an array of at most 1000 refused releases' });
     revocations = parsed.data;
   }
-  store.recordReceipt(target, { status, skills: clean, ...(changed ? { changed } : {}), ...(revocations ? { revocations } : {}), receivedAt: new Date().toISOString(), attestation: 'agent-reported' });
+  // `healthySince` is the registry's own record of how long this target has reported each release
+  // activated; automatic promotion counts a target only after that has lasted a while.
+  const receivedAt = Date.now();
+  const previous = (store.listReceipts(target) as Array<{ receipt_json: string | null }>)[0]?.receipt_json ?? null;
+  store.recordReceipt(target, { status, skills: clean, ...(changed ? { changed } : {}), ...(revocations ? { revocations } : {}), receivedAt: new Date(receivedAt).toISOString(), attestation: 'agent-reported',
+    healthySince: healthySince(previous, { status, skills: clean }, receivedAt) });
   // Opt-in canary promotion and rollback; a failure here never loses the stored receipt.
   if (config.rollout.promoteAfter !== null || config.rollout.autoRollback) {
-    try { applyRolloutPolicy(config.rollout, target, { status, skills: clean, ...(changed ? { changed } : {}) }); } catch (error) { console.error('rollout policy failed', error); }
+    try { applyRolloutPolicy(config.rollout, target, { status, skills: clean, ...(changed ? { changed } : {}) }, receivedAt); } catch (error) { console.error('rollout policy failed', error); }
   }
   return c.json({ ok: true });
 });
@@ -390,7 +399,8 @@ app.get('/v1/skills/:slug/releases/:version', async (c) => {
   }));
 });
 
-// The release promoted on the requested channel stays public, as before. Any other immutable release of
+// The release promoted on the requested channel is public unless HIVE_SKILLS_REQUIRE_ENROLLED_TARGET
+// is set, when it needs a pinned-release reader too. Any other immutable release of
 // an enabled skill is served to a pinned-release reader (skills.pinned-release.v1); anonymous callers
 // still see unpromoted, superseded and withdrawn releases as missing.
 app.get('/v1/skills/:slug/releases/:version/archive', async (c) => {
@@ -398,7 +408,11 @@ app.get('/v1/skills/:slug/releases/:version/archive', async (c) => {
   const version = c.req.param('version');
   const skill = store.getSkill(skillSlug);
   const promoted = store.channelRelease(channelParam(c.req.query('channel')), skillSlug);
-  if (skill?.enabled && promoted?.version === version) return archiveResponse(c, promoted);
+  if (skill?.enabled && promoted?.version === version) {
+    // Opt-in: even a promoted release goes only to a target assigned the skill, or an administrator.
+    if (config.requireEnrolledTarget) await requirePinnedReader(c, skillSlug);
+    return archiveResponse(c, promoted);
+  }
   const credentials = c.req.query('target') !== undefined || c.req.header('authorization') !== undefined || readAuth(c.req.header('cookie')) !== undefined;
   if (!credentials) throw new HTTPException(404, { message: 'Release archive not found' });
   await requirePinnedReader(c, skillSlug);
@@ -419,6 +433,7 @@ app.post('/auth/login', async (c) => {
   // A name no OS account can have never reaches PAM, so it must not occupy a throttle slot either.
   if (!validUsername(username)) throw new HTTPException(401, { message: 'OS authentication failed' });
   // The audit names the client address; the throttle counts its key (an IPv6 client by its /64).
+  // Refusals are keyed on the source address, alone or with the account, never on the account alone.
   const source = requestSource(c);
   const throttleKey = sourceKey(source);
   const refusal = loginThrottle.refusal(username, throttleKey);
@@ -427,12 +442,16 @@ app.post('/auth/login', async (c) => {
     if (refusal.first) store.audit(username, 'login.failed', 'session', { username, source, throttled: true, throttle: refusal.reason, retryAfterSeconds: refusal.retryAfterSeconds });
     throw rateLimited(refusal.retryAfterSeconds);
   }
-  if (!await authenticateOsUser(username, password)) {
+  // Failed attempts on this account from other addresses slow this one down a little; they never
+  // refuse it, so nobody can keep an administrator with the right password out.
+  const slowdown = config.adminUsers.has(username) ? loginThrottle.slowdownMs(username, throttleKey) : 0;
+  if (slowdown > 0) await new Promise((resolve) => setTimeout(resolve, slowdown));
+  if (!await authenticateAdmin(username, password)) {
     const state = loginThrottle.failed(username, throttleKey);
     store.audit(username, 'login.failed', 'session', { username, source, throttled: false, accountDelaySeconds: state.accountDelaySeconds, sourceFailures: state.sourceFailures });
     throw new HTTPException(401, { message: 'OS authentication failed' });
   }
-  loginThrottle.succeeded(username);
+  loginThrottle.succeeded(username, throttleKey);
   const token = createSession(username);
   c.header('Set-Cookie', sessionCookie(token));
   store.audit(username, 'login', 'session', {});

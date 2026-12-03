@@ -2,6 +2,54 @@
 
 ## [Unreleased]
 
+### Added
+
+- `HIVE_SKILLS_REQUIRE_ENROLLED_TARGET=true` (off by default) serves the agent manifest and
+  every release archive only to an enrolled target or a registry administrator, and refuses a
+  target the archive of a skill outside its skill list. Without it promoted releases stay
+  public, as documented. The Hermes bridge now presents its target and token when it downloads
+  an archive, which the setting needs and which changes nothing while it is off.
+
+- Hermes bridge: `HIVE_SKILLS_VERSION_DECREASE=refuse` in `bridge.env` (default `allow`) fails
+  the sync when the manifest would replace an installed skill with a lower version, so the
+  registry cannot move that host back to a superseded release. With it set, a rollback made on
+  the registry (including the automatic canary rollback) does not reach the host until the sync
+  is run once with `allow`.
+
+### Security
+
+- Automatic canary promotion can no longer be triggered by one target's receipts. With
+  `HIVE_SKILLS_CANARY_PROMOTE_AFTER` set, a release is promoted only after at least two distinct
+  canary targets have each reported it activated for ten minutes, by the registry's own clock.
+  A receipt now counts, for promotion and for automatic rollback, only for the skills its
+  target is assigned.
+
+- OS-account sign-in (source installs) asks PAM only for the accounts in
+  `HIVE_SKILLS_ADMIN_USERS`. Before, `POST /auth/login` tested the password of any OS account
+  name it was given.
+- The sign-in throttle can no longer lock an account out. A failed attempt used to make the
+  account wait 15 seconds for every client, so anyone who knew an administrator's name could
+  keep that account refused. The wait now applies to the same account from the same client
+  address; failures from other addresses only hold the account's next attempts for up to 2
+  seconds before the password is checked.
+
+### Upgrade notes
+
+- Before setting `HIVE_SKILLS_REQUIRE_ENROLLED_TARGET=true`, redeploy the Hermes bridge on every
+  agent host and give every reader an enrollment: older bridges, bridges without a target and
+  any service that downloads promoted archives without a target get `401` once it is on. The
+  README lists the steps. Leaving the setting unset needs no action.
+- OS accounts that are not in `HIVE_SKILLS_ADMIN_USERS` can no longer sign in at
+  `POST /auth/login` (their session could only read `GET /auth/me`). Administrators, their
+  passwords and existing sessions are unaffected.
+- `HIVE_SKILLS_CANARY_PROMOTE_AFTER=1` now behaves as `2`: a fleet with a single canary target
+  is no longer promoted automatically (promote by hand, or enroll a second canary target).
+  Every automatic promotion also waits until the counted targets have reported the release
+  activated for at least ten minutes, so with the bridge's 15-minute timer it happens on their
+  second report instead of the first. The settings keep their names and values.
+- Automatic rollback still acts on one target's `restart_failed` receipt, now only for skills
+  that target is assigned.
+
 ## [1.12.1] - 2026-12-02
 
 Rebuild of 1.12.0 with a patched OpenSSL in the image. No behaviour change.

@@ -29,6 +29,13 @@ const tokens: Record<string, string> = {};
 const receipt = (target: string, status: string, skills: Record<string, { version: string; sha256: string }>, changed?: string[]) => app.request(`https://skills.example.com/v1/agent/receipts/${target}`, {
   method: 'POST', headers: { authorization: `Bearer ${tokens[target]}`, 'content-type': 'application/json' }, body: JSON.stringify({ status, skills, ...(changed ? { changed } : {}) }),
 });
+/** Run `step` with the registry's clock moved `ms` ahead. */
+const later = async <T>(ms: number, step: () => T | Promise<T>): Promise<T> => {
+  const real = Date.now;
+  Date.now = () => real() + ms;
+  try { return await step(); } finally { Date.now = real; }
+};
+const SOAKED = 11 * 60_000;
 const versions = (slug: string) => ({ stable: store.channelRelease('stable', slug)?.version, canary: store.channelRelease('canary', slug)?.version });
 const systemAudit = () => (store.listAudit(100, Number.MAX_SAFE_INTEGER) as Array<{ actor: string; action: string; subject: string; details: string }>).filter((row) => row.actor === 'system');
 
@@ -43,7 +50,7 @@ test('the policy settings are validated', () => {
   assert.throws(() => parseRolloutPolicyEnv({ HIVE_SKILLS_CANARY_AUTO_ROLLBACK: 'yes' }));
 });
 
-test('a canary release is promoted to stable after enough distinct healthy canary targets', async () => {
+test('a canary release is promoted to stable after enough distinct canary targets stayed healthy', async () => {
   store.createSkill({ slug: 'promote-example', name: 'Promote example', description: 'Synthetic fixture', homepage: null, enabled: true });
   const stable = release('promote-example', '1.0.0', 'a');
   const canary = release('promote-example', '1.1.0', 'b');
@@ -56,7 +63,10 @@ test('a canary release is promoted to stable after enough distinct healthy canar
   // A different digest under the same version is not the canary release.
   await receipt('agent-2', 'activated', { 'promote-example': { ...canary, sha256: 'f'.repeat(64) } });
   assert.deepEqual(versions('promote-example'), { stable: '1.0.0', canary: '1.1.0' });
+  // Two targets reporting it once is not enough: each must have kept reporting it for a while.
   await receipt('agent-2', 'activated', { 'promote-example': canary });
+  assert.deepEqual(versions('promote-example'), { stable: '1.0.0', canary: '1.1.0' });
+  await later(SOAKED, () => receipt('agent-1', 'activated', { 'promote-example': canary }));
   assert.deepEqual(versions('promote-example'), { stable: '1.1.0', canary: '1.1.0' });
   const [promoted] = systemAudit();
   assert.equal(promoted?.action, 'release.promote');
@@ -75,6 +85,7 @@ test('an advised canary release is never promoted automatically', async () => {
   store.setReleaseAdvisory('advised-example', canary.version, 'deprecated', 'Do not ship', 'admin');
   await receipt('agent-1', 'activated', { 'advised-example': canary });
   await receipt('agent-2', 'activated', { 'advised-example': canary });
+  await later(SOAKED, () => receipt('agent-1', 'activated', { 'advised-example': canary }));
   assert.equal(versions('advised-example').stable, undefined);
 });
 
@@ -137,4 +148,56 @@ test('a malformed changed list is refused', async () => {
     });
     assert.equal(response.status, 400);
   }
+});
+
+test('one canary target cannot promote a release, however often or however long it reports', async () => {
+  store.createSkill({ slug: 'single-example', name: 'Single example', description: 'Synthetic fixture', homepage: null, enabled: true });
+  const stable = release('single-example', '1.0.0', '5');
+  const canary = release('single-example', '1.1.0', '6');
+  store.promoteRelease('single-example', stable.version, 'stable');
+  store.promoteRelease('single-example', canary.version, 'canary');
+  const { applyRolloutPolicy } = await import('./rollout.js');
+  await receipt('agent-1', 'activated', { 'single-example': canary });
+  await later(SOAKED, () => receipt('agent-1', 'activated', { 'single-example': canary }));
+  // Even a setting of 1 needs a second target.
+  assert.deepEqual(applyRolloutPolicy({ promoteAfter: 1, autoRollback: false }, 'agent-1', { status: 'activated', skills: { 'single-example': canary } }, Date.now() + 2 * SOAKED), []);
+  assert.deepEqual(versions('single-example'), { stable: '1.0.0', canary: '1.1.0' });
+  // The time a target has been healthy is the registry's record: a value in the request is ignored,
+  // and reporting another release in between starts the wait again.
+  const forged = await app.request('https://skills.example.com/v1/agent/receipts/agent-2', { method: 'POST', headers: { authorization: `Bearer ${tokens['agent-2']}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ status: 'activated', skills: { 'single-example': canary }, receivedAt: '2020-01-01T00:00:00.000Z', healthySince: { 'single-example': { ...canary, since: '2020-01-01T00:00:00.000Z' } } }) });
+  assert.equal(forged.status, 200);
+  await receipt('agent-1', 'activated', { 'single-example': canary });
+  assert.deepEqual(versions('single-example'), { stable: '1.0.0', canary: '1.1.0' });
+  await later(SOAKED, () => receipt('agent-2', 'restart_failed', { 'single-example': stable }));
+  await later(SOAKED + 1000, () => receipt('agent-2', 'activated', { 'single-example': canary }));
+  assert.deepEqual(versions('single-example'), { stable: '1.0.0', canary: '1.1.0' });
+  await later(2 * SOAKED + 2000, () => receipt('agent-2', 'activated', { 'single-example': canary }));
+  assert.deepEqual(versions('single-example'), { stable: '1.1.0', canary: '1.1.0' });
+});
+
+test('a target moves only releases of the skills it is assigned', async () => {
+  for (const slug of ['assigned-example', 'foreign-example']) {
+    store.createSkill({ slug, name: slug, description: 'Synthetic fixture', homepage: null, enabled: true });
+    store.promoteRelease(slug, release(slug, '1.0.0', slug === 'assigned-example' ? '7' : '8').version, 'stable');
+  }
+  const assigned = release('assigned-example', '1.1.0', 'a');
+  const foreign = release('foreign-example', '1.1.0', 'b');
+  store.promoteRelease('assigned-example', assigned.version, 'canary');
+  store.promoteRelease('foreign-example', foreign.version, 'canary');
+  // Both canary targets are limited to one skill and report the other one too.
+  tokens['agent-1'] = store.enrollTarget('agent-1', 'canary', ['assigned-example']);
+  tokens['agent-2'] = store.enrollTarget('agent-2', 'canary', ['assigned-example']);
+  const both = { 'assigned-example': assigned, 'foreign-example': foreign };
+  await receipt('agent-1', 'restart_failed', both, ['assigned-example', 'foreign-example']);
+  assert.deepEqual(versions('foreign-example'), { stable: '1.0.0', canary: '1.1.0' });
+  assert.deepEqual(versions('assigned-example'), { stable: '1.0.0', canary: '1.0.0' });
+  store.promoteRelease('assigned-example', assigned.version, 'canary');
+  await receipt('agent-1', 'activated', both);
+  await receipt('agent-2', 'activated', both);
+  await later(SOAKED, () => receipt('agent-1', 'activated', both));
+  assert.deepEqual(versions('foreign-example'), { stable: '1.0.0', canary: '1.1.0' });
+  assert.deepEqual(versions('assigned-example'), { stable: '1.1.0', canary: '1.1.0' });
+  tokens['agent-1'] = store.enrollTarget('agent-1', 'canary', null);
+  tokens['agent-2'] = store.enrollTarget('agent-2', 'canary', null);
 });
