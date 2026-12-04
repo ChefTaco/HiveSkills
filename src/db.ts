@@ -4,6 +4,8 @@ import { DatabaseSync } from './sqlite.js';
 import { DeploymentJournal } from './deployment-journal.js';
 import { config } from './config.js';
 import { compatibleVersion } from './compatibility.js';
+import { removeArchive } from './archive.js';
+import { initializeTransparencyProjection, refreshTransparencyProjection } from './transparency-projection.js';
 import type { HiveEventRecords } from './hive-events.js';
 import { EVENT_AUDIT_ACTIONS, EVENT_DEPLOYMENT_STATUSES } from './hive-events.js';
 import { TARGET_ACTIONS, type AuditExportRow } from './audit-export.js';
@@ -13,6 +15,7 @@ import { buildEntry, entryHash, GENESIS_HASH, type LogHead, type LogKind, type L
 import { logKey, signEntry, signHead } from './transparency.js';
 if (!existsSync(config.databasePath)) throw new Error('Skills database is missing; run hive-skills migrate before opening storage');
 const db = new DatabaseSync(config.databasePath, { enableForeignKeyConstraints: true });
+initializeTransparencyProjection(db);
 const tokenHash = (token: string) => createHash('sha256').update(token).digest('hex');
 /** The format of every session id this registry has issued: `randomBytes(32).toString('base64url')`. */
 const ISSUED_SESSION_ID = /^[A-Za-z0-9_-]{43}$/;
@@ -45,6 +48,7 @@ const appendLog = (kind: LogKind, subject: Record<string, unknown>): void => {
   const entry = buildEntry({ index, previousHash: last?.hash ?? GENESIS_HASH, kind, recordedAt: now(), subject });
   const hash = entryHash(entry);
   db.prepare('INSERT INTO transparency_log VALUES (?,?,?,?,?)').run(index, entry, hash, key.keyId, signEntry(key, index, hash));
+  refreshTransparencyProjection(db);
 };
 /** The base64url public key of a pinned publisher key id, if pinned. */
 const pinnedPublicKey = (keyId: string | null | undefined): string | undefined => {
@@ -143,6 +147,26 @@ export const store = {
     if (db.prepare('DELETE FROM skills WHERE slug = ?').run(slug).changes !== 1) return false;
     if (releases.length) appendLog('skill.deleted', { slug, releases: releases.map((row) => ({ version: row.version, sha256: row.sha256 })) });
     return true;
+  }),
+  /** Clear a bounded batch of unreferenced managed archives. A failed unlink stays queued. */
+  pruneDeletedArchives: (): number => transaction(() => {
+    const entries = db.prepare(`
+      SELECT q.path FROM deleted_archive_projection q
+      WHERE NOT EXISTS (SELECT 1 FROM releases r WHERE r.archive_path=q.path)
+      ORDER BY q.attempted_at,q.path LIMIT 100
+    `).all() as Array<{ path: string }>;
+    const remove = db.prepare('DELETE FROM deleted_archive_projection WHERE path=?');
+    const retry = db.prepare('UPDATE deleted_archive_projection SET attempted_at=? WHERE path=?');
+    let failed = 0;
+    for (const { path } of entries) {
+      try { removeArchive(path); } catch {
+        retry.run(Date.now(), path);
+        failed++;
+        continue;
+      }
+      remove.run(path);
+    }
+    return failed;
   }),
   /** Insert a release and, when given, its verified publisher signature, in one transaction. */
   /** Its transparency log entry (`release.published`) is appended in the same transaction. */
@@ -263,37 +287,44 @@ export const store = {
    * withdrawn again. Returns the number of entries appended.
    */
   reconcileTransparencyLog: (): { appended: number; withdrawn: number } => transaction(() => {
-    type Logged = { sha256: string; signature: string | null };
-    const logged = new Map<string, Logged>();
-    let before = 0;
-    for (const row of db.prepare('SELECT entry FROM transparency_log ORDER BY log_index').iterate() as Iterable<{ entry: string }>) {
-      before++;
-      const entry = JSON.parse(row.entry) as { kind: string; subject: { slug: string; version?: string; sha256?: string; signature?: { keyId: string; value: string } | null; releases?: Array<{ version: string }> } };
-      const id = `${entry.subject.slug}@${entry.subject.version}`;
-      if (entry.kind === 'release.published') logged.set(id, { sha256: entry.subject.sha256!, signature: entry.subject.signature ? `${entry.subject.signature.keyId}:${entry.subject.signature.value}` : null });
-      else if (entry.kind === 'release.signed') logged.set(id, { ...logged.get(id)!, signature: `${entry.subject.signature!.keyId}:${entry.subject.signature!.value}` });
-      else if (entry.kind === 'skill.deleted') for (const release of entry.subject.releases ?? []) logged.delete(`${entry.subject.slug}@${release.version}`);
+    refreshTransparencyProjection(db);
+    const size = () => (db.prepare('SELECT COALESCE(MAX(log_index) + 1,0) AS size FROM transparency_log').get() as { size: number }).size;
+    const before = size();
+    // Keep the reconciliation worklist stable as appending entries updates the projection.
+    db.exec(`
+      CREATE TEMP TABLE reconciliation_gone AS
+      SELECT p.*, r.version IS NOT NULL AS replaced
+      FROM transparency_projection p LEFT JOIN releases r ON r.skill_slug=p.slug AND r.version=p.version
+      WHERE r.version IS NULL OR p.sha256 IS NOT r.sha256;
+      CREATE INDEX temp.reconciliation_gone_slug ON reconciliation_gone (slug, replaced, published_at);
+      CREATE TEMP TABLE reconciliation_changed AS
+      SELECT r.skill_slug,r.version,r.sha256,s.key_id,s.signature,r.created_at,
+             p.sha256 IS NOT r.sha256 AS publish
+      FROM releases r
+      LEFT JOIN release_signatures s ON s.skill_slug=r.skill_slug AND s.version=r.version
+      LEFT JOIN transparency_projection p ON p.slug=r.skill_slug AND p.version=r.version
+      WHERE p.sha256 IS NOT r.sha256
+         OR (s.key_id IS NOT NULL AND (s.key_id IS NOT p.key_id OR s.signature IS NOT p.signature));
+    `);
+    const slugs = db.prepare('SELECT slug FROM reconciliation_gone GROUP BY slug ORDER BY MIN(replaced), MIN(published_at)');
+    for (const { slug } of slugs.iterate() as Iterable<{ slug: string }>) {
+      const releases = db.prepare('SELECT version,sha256 FROM reconciliation_gone WHERE slug=? ORDER BY replaced,published_at').all(slug);
+      appendLog('skill.deleted', { slug, releases, backfilled: true });
     }
-    const rows = db.prepare('SELECT r.skill_slug,r.version,r.sha256,s.key_id,s.signature FROM releases r LEFT JOIN release_signatures s ON s.skill_slug=r.skill_slug AND s.version=r.version ORDER BY r.created_at,r.skill_slug,r.version').all() as Array<{ skill_slug: string; version: string; sha256: string; key_id: string | null; signature: string | null }>;
-    const present = new Set(rows.map((row) => `${row.skill_slug}@${row.version}`));
-    const gone = new Map<string, Array<{ version: string; sha256: string }>>();
-    const forget = (slug: string, version: string, digest: string) => gone.set(slug, [...(gone.get(slug) ?? []), { version, sha256: digest }]);
-    for (const [id, entry] of logged) if (!present.has(id)) { const at = id.lastIndexOf('@'); forget(id.slice(0, at), id.slice(at + 1), entry.sha256); }
-    for (const row of rows) { const entry = logged.get(`${row.skill_slug}@${row.version}`); if (entry && entry.sha256 !== row.sha256) forget(row.skill_slug, row.version, entry.sha256); }
-    for (const [slug, releases] of gone) appendLog('skill.deleted', { slug, releases, backfilled: true });
-    for (const row of rows) {
-      const entry = logged.get(`${row.skill_slug}@${row.version}`);
+    type Changed = { skill_slug: string; version: string; sha256: string; key_id: string | null; signature: string | null; publish: number };
+    for (const row of db.prepare('SELECT * FROM reconciliation_changed ORDER BY created_at,skill_slug,version').iterate() as Iterable<Changed>) {
       const signature = row.key_id && row.signature ? { keyId: row.key_id, value: row.signature } : null;
-      if (!entry || entry.sha256 !== row.sha256) appendLog('release.published', { slug: row.skill_slug, version: row.version, sha256: row.sha256, signature, backfilled: true });
-      else if (signature && entry.signature !== `${signature.keyId}:${signature.value}`) appendLog('release.signed', { slug: row.skill_slug, version: row.version, sha256: row.sha256, signature, backfilled: true });
+      const identity = { slug: row.skill_slug, version: row.version, sha256: row.sha256 };
+      if (row.publish) appendLog('release.published', { ...identity, signature, backfilled: true });
+      else if (signature) appendLog('release.signed', { ...identity, signature, backfilled: true });
     }
+    db.exec('DROP TABLE reconciliation_gone; DROP TABLE reconciliation_changed;');
     // Record the signer of signatures stored before signers were kept, when the pinned key verifies them.
     for (const row of db.prepare('SELECT s.skill_slug,s.version,s.key_id,s.signature,r.sha256 FROM release_signatures s JOIN releases r ON r.skill_slug=s.skill_slug AND r.version=s.version LEFT JOIN release_signature_keys k ON k.skill_slug=s.skill_slug AND k.version=s.version WHERE k.public_key IS NULL').all() as Array<{ skill_slug: string; version: string; key_id: string; signature: string; sha256: string }>) {
       const publicKey = pinnedPublicKey(row.key_id);
       if (publicKey && verifyReleaseSignature(config.publisherKeys, { slug: row.skill_slug, version: row.version, sha256: row.sha256 }, { keyId: row.key_id, value: row.signature })) db.prepare('INSERT INTO release_signature_keys VALUES (?,?,?)').run(row.skill_slug, row.version, publicKey);
     }
-    const after = (db.prepare('SELECT COUNT(*) AS count FROM transparency_log').get() as { count: number }).count;
-    return { appended: after - before, withdrawn: withdrawRevoked(currentRevocations()).length };
+    return { appended: size() - before, withdrawn: withdrawRevoked(currentRevocations()).length };
   }),
   /** Every release with its signature and channels, newest first, for the signature overview. */
   signedReleases: (limit: number): Array<{ slug: string; version: string; sha256: string; createdAt: string; signature: ReleaseSignature | null; signerPublicKey: string | undefined; channels: string[] }> => {

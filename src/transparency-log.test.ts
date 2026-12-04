@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { after } from 'node:test';
@@ -252,4 +252,48 @@ test('a registry whose transparency log cannot be reconciled refuses to start', 
     assert.match(result.stdout, /^refused: /m, result.stderr);
     assert.doesNotMatch(result.stdout, /started/);
   } finally { rmSync(data, { recursive: true, force: true }); }
+});
+
+test('deleting a skill reclaims accumulated managed archives and retains signed history', async () => {
+  const { persistArchive } = await import('./archive.js');
+  const gone = 'archive-backlog';
+  const kept = 'archive-live';
+  for (const slug of [gone, kept]) store.createSkill({ slug, name: slug, description: 'Synthetic fixture', homepage: null, enabled: true });
+  const bytes = archive('managed-cleanup');
+  const add = (slug: string, version: string) => {
+    const persisted = persistArchive(slug, version, bytes);
+    store.addRelease({ skillSlug: slug, version, sha256: persisted.sha256, archivePath: persisted.path, notes: null, createdAt: new Date().toISOString() });
+    return persisted.path;
+  };
+  const deleted = Array.from({ length: 64 }, (_, index) => add(gone, `1.0.${index}`));
+  const retained = add(kept, '1.0.0');
+  assert.ok(deleted.every((path) => existsSync(path)));
+  assert.equal((await app.request(url(`/admin/skills/${gone}`), { method: 'DELETE', headers: admin })).status, 204);
+  assert.equal(deleted.filter((path) => existsSync(path)).length, 0);
+  assert.ok(existsSync(retained));
+  const entry = store.transparencyEntries(store.transparencyHead().size - 1, 1)[0]!;
+  const removal = JSON.parse(entry.entry) as { kind: string; subject: { releases: unknown[] } };
+  assert.equal(removal.kind, 'skill.deleted');
+  assert.equal(removal.subject.releases.length, 64);
+});
+
+test('reconciles a large signed history without parsing its old entries on every restart', () => {
+  const slug = 'retired-history';
+  store.createSkill({ slug, name: slug, description: 'Synthetic fixture', homepage: null, enabled: true });
+  for (let n = 0; n < 1_003; n++) {
+    store.addRelease({ skillSlug: slug, version: `1.0.${n}`, sha256: 'a'.repeat(64), archivePath: '/nonexistent', notes: null, createdAt: new Date().toISOString() });
+  }
+  store.deleteSkill(slug);
+  const before = store.transparencyHead().headHash;
+  let parsedOld = 0;
+  const parse = JSON.parse;
+  JSON.parse = (value, reviver) => {
+    if (typeof value === 'string' && value.includes(`"slug":"${slug}"`)) parsedOld++;
+    return parse(value, reviver);
+  };
+  try {
+    assert.deepEqual(store.reconcileTransparencyLog(), { appended: 0, withdrawn: 0 });
+    assert.equal(store.transparencyHead().headHash, before);
+  } finally { JSON.parse = parse; }
+  assert.equal(parsedOld, 0);
 });
