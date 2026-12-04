@@ -193,6 +193,17 @@ for (const target of config.targets) store.seedTarget(target);
   const { appended, withdrawn } = store.reconcileTransparencyLog();
   if (appended || withdrawn) console.log(`transparency log: recorded ${appended} backfilled entr${appended === 1 ? 'y' : 'ies'}; withdrew ${withdrawn} revoked release promotion(s)`);
 }
+const pruneDeletedArchives = (): void => {
+  try {
+    const failed = store.pruneDeletedArchives();
+    if (failed) console.warn(`Skills archive cleanup will retry ${failed} archive(s)`);
+  } catch {
+    console.warn('Skills archive cleanup could not run and will retry');
+  }
+};
+pruneDeletedArchives();
+setInterval(pruneDeletedArchives, 60_000).unref();
+
 /** A refusal from the store becomes the HTTP answer it names. */
 const refusal = (error: unknown): never => {
   if (error instanceof ReleaseRefusedError) throw new HTTPException(error.status, { message: error.message });
@@ -507,6 +518,7 @@ app.patch('/admin/skills/:slug', requireAuth(true), async (c) => {
 app.delete('/admin/skills/:slug', requireAuth(true), (c) => {
   const existing = store.getSkill(c.req.param('slug'));
   if (!existing || !store.deleteSkill(existing.slug)) throw new HTTPException(404, { message: 'Skill not found' });
+  pruneDeletedArchives();
   store.audit(c.get('auth').username, 'skill.delete', existing.slug, {});
   return c.body(null, 204);
 });
