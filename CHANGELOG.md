@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.13.1] - 2026-12-04
+
 - Reclaim unreferenced managed archives after deleting a skill, including historical deletions. Cleanup retries in bounded batches and preserves signed transparency records.
 - Keep a rebuildable transparency projection in SQLite so startup processes new log entries and reconciles current releases without walking the complete signed history on each restart.
 
